@@ -2,6 +2,7 @@
 
 #include "ui/Theme.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace
@@ -37,7 +38,7 @@ OverlayView::OverlayView()
 {
     prepare (48000.0);
 
-    styleButton.setTooltip ("Background: Split, Quiet blue or 3D");
+    styleButton.setTooltip ("Background: Split, Quiet blue or 3D, and the glow under the traces");
     styleButton.setColour (juce::TextButton::buttonColourId, Theme::face);
     styleButton.setColour (juce::TextButton::textColourOffId, Theme::spectrumAccent);
     styleButton.onClick = [this]
@@ -46,6 +47,8 @@ OverlayView::OverlayView()
         menu.addItem ("Split: traces above, sum waterfall below", true, style == Style::split, [this] { setStyle (Style::split); });
         menu.addItem ("Quiet blue: sum waterfall behind the traces", true, style == Style::quietBlue, [this] { setStyle (Style::quietBlue); });
         menu.addItem ("3D: sum as a grey 3D surface, heat colour on loud ridges", true, style == Style::grey3d, [this] { setStyle (Style::grey3d); });
+        menu.addSeparator();
+        menu.addItem ("Glow under traces", true, glow, [this] { setGlow (! glow); });
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (styleButton));
     };
     addAndMakeVisible (styleButton);
@@ -164,8 +167,16 @@ void OverlayView::clearPeaks()
     repaint();
 }
 
+void OverlayView::setGlow (bool on)
+{
+    glow = on;
+    repaint();
+    settingsChanged();
+}
+
 void OverlayView::saveTo (juce::ValueTree& state) const
 {
+    state.setProperty ("overlayGlow", glow, nullptr);
     state.setProperty ("overlayStyle", styleId (style), nullptr);
     state.setProperty ("overlayShown", getShownMask(), nullptr);
     state.setProperty ("overlayAveraging", averagingIndex, nullptr);
@@ -193,6 +204,7 @@ void OverlayView::restoreFrom (const juce::ValueTree& state, AudioEngine& e)
     setAveragingIndex (state.getProperty ("overlayAveraging", 2));
     setPeakIndex (state.getProperty ("overlayPeak", 2));
     setRangeIndex (state.getProperty ("overlayRange", 1));
+    setGlow (state.getProperty ("overlayGlow", true));
 
     const auto ids = juce::StringArray::fromTokens (state.getProperty ("overlaySlots").toString(), ",", {});
     const auto widths = juce::StringArray::fromTokens (state.getProperty ("overlayThickness").toString(), ",", {});
@@ -584,8 +596,76 @@ void OverlayView::drawAxes (juce::Graphics& g, juce::Rectangle<float> face, juce
     }
 }
 
+float OverlayView::traceLevelAt (int source, float norm) const noexcept
+{
+    const auto& trace = channels[(size_t) source].trace;
+    const float pos = juce::jlimit (0.0f, (float) (tracePoints - 1), norm * (float) (tracePoints - 1));
+    const int i = juce::jmin ((int) pos, tracePoints - 2);
+    const float frac = pos - (float) i;
+    return trace[(size_t) i] + (trace[(size_t) i + 1] - trace[(size_t) i]) * frac;
+}
+
+/// The fill under the traces: each source's colour, strongest just under its
+/// line and fading downward. Built at one column per trace point and drawn
+/// stretched, so the fade stays smooth at any size.
+void OverlayView::rebuildGlowImage (int numShown)
+{
+    const float bottom = bottomDb();
+    const float strength = (numShown <= 1 ? 0.4f : numShown == 2 ? 0.32f : numShown <= 4 ? 0.24f : 0.18f)
+                         * (style == Style::grey3d ? 0.6f : 1.0f);   // let the 3D show through
+    constexpr float fadeDepth = 0.3f;   // of the plot height
+
+    std::array<float, Sources::count * tracePoints> lineY {};
+    for (int s = 0; s < Sources::count; ++s)
+        for (int i = 0; i < tracePoints; ++i)
+            lineY[(size_t) (s * tracePoints + i)]
+                = (topDb - juce::jlimit (bottom, topDb, channels[(size_t) s].trace[(size_t) i])) / (topDb - bottom);
+
+    const juce::Image::BitmapData pixels (glowImage, juce::Image::BitmapData::writeOnly);
+    for (int r = 0; r < glowRows; ++r)
+    {
+        const float y = ((float) r + 0.5f) / (float) glowRows;
+        for (int i = 0; i < tracePoints; ++i)
+        {
+            float red = 0.0f, green = 0.0f, blue = 0.0f, alpha = 0.0f;   // premultiplied
+            for (int s = Sources::count - 1; s >= 0; --s)   // A last, so on top
+            {
+                if (! isVisible (s))
+                    continue;
+                const float d = y - lineY[(size_t) (s * tracePoints + i)];
+                const float cover = juce::jlimit (0.0f, 1.0f, 1.0f + d * (float) glowRows);
+                if (cover <= 0.0f || d > fadeDepth)
+                    continue;
+                const float f = 1.0f - juce::jmax (0.0f, d) / fadeDepth;
+                const float a = strength * f * f * cover;
+                const auto c = colours[(size_t) s];
+                red   = c.getFloatRed()   * a + red   * (1.0f - a);
+                green = c.getFloatGreen() * a + green * (1.0f - a);
+                blue  = c.getFloatBlue()  * a + blue  * (1.0f - a);
+                alpha = a + alpha * (1.0f - a);
+            }
+            pixels.setPixelColour (i, r, alpha > 0.0f ? juce::Colour::fromFloatRGBA (red / alpha, green / alpha, blue / alpha, alpha)
+                                                      : juce::Colours::transparentBlack);
+        }
+    }
+}
+
 void OverlayView::drawTraces (juce::Graphics& g, juce::Rectangle<float> plot) const
 {
+    if (glow)
+    {
+        // Column i sits at x = i / (n - 1) of the plot, so widen the image by half a column each side.
+        const float half = plot.getWidth() / (float) (tracePoints - 1) * 0.5f;
+        g.saveState();
+        g.reduceClipRegion (plot.toNearestInt());
+        g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+        g.drawImage (glowImage, plot.expanded (half, 0.0f), juce::RectanglePlacement::stretchToFit);
+        g.restoreState();
+    }
+
+    g.saveState();
+    g.reduceClipRegion (plot.expanded (2.0f, 0.0f).withTrimmedTop (-4.0f).toNearestInt());
+
     // A drawn last, so it sits on top.
     for (int s = Sources::count - 1; s >= 0; --s)
     {
@@ -618,12 +698,24 @@ void OverlayView::drawTraces (juce::Graphics& g, juce::Rectangle<float> plot) co
             g.fillPath (dashed);
         }
 
-        // Black outline keeps each trace readable where lines cross.
-        g.setColour (juce::Colours::black);
-        g.strokePath (line, juce::PathStrokeType (width + 2.3f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-        g.setColour (colour);
+        // Glow: a soft halo in the source colour, so the line reads from across a room.
+        if (glow)
+        {
+            const std::pair<float, float> halo[] { { 12.0f, 0.06f }, { 7.0f, 0.1f }, { 3.5f, 0.2f } };
+            for (const auto& [extra, alpha] : halo)
+            {
+                g.setColour (colour.withAlpha (alpha));
+                g.strokePath (line, juce::PathStrokeType (width + extra, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            }
+        }
+
+        // Dark outline keeps each trace readable where lines cross.
+        g.setColour (juce::Colours::black.withAlpha (glow ? 0.7f : 1.0f));
+        g.strokePath (line, juce::PathStrokeType (width + (glow ? 1.6f : 2.3f), juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        g.setColour (glow ? colour.brighter (0.15f) : colour);
         g.strokePath (line, juce::PathStrokeType (width, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
     }
+    g.restoreState();
 }
 
 /// Colour for a 3D ridge: grey when quiet, warming through the heat colours
@@ -633,7 +725,8 @@ static juce::Colour ridgeColour (float level, float t) noexcept
     const float g = (30.0f + 190.0f * level) / 255.0f;
     const auto grey = juce::Colour::fromFloatRGBA (g, g, juce::jmin (1.0f, g + 0.025f), 1.0f);
     const float heat = 0.9f * std::pow (juce::jmax (0.0f, (level - 0.22f) / 0.78f), 0.8f);
-    return grey.interpolatedWith (Theme::heat (0.42f + 0.56f * level), heat).withMultipliedBrightness (1.0f - 0.7f * t);
+    return grey.interpolatedWith (Theme::heat (0.42f + 0.56f * level), heat)
+               .withMultipliedBrightness (1.0f - 0.9f * std::pow (t, 0.75f));
 }
 
 void OverlayView::drawGrey3d (juce::Graphics& g, juce::Rectangle<float> plot) const
@@ -671,7 +764,8 @@ void OverlayView::drawGrey3d (juce::Graphics& g, juce::Rectangle<float> plot) co
             {
                 const auto c = ridgeColour (level, t);
                 // Quiet floor lines stay faint so the ridges carry the picture.
-                lit.addColour (u, c.brighter (0.25f).withMultipliedAlpha (0.12f + 0.88f * juce::jmin (1.0f, level * 4.0f)));
+                lit.addColour (u, c.brighter (0.25f).withMultipliedAlpha ((0.12f + 0.88f * juce::jmin (1.0f, level * 4.0f))
+                                                                          * (1.0f - 0.75f * t)));
                 face.addColour (u, c.withMultipliedBrightness (0.45f));
             }
         }
@@ -691,6 +785,26 @@ void OverlayView::drawGrey3d (juce::Graphics& g, juce::Rectangle<float> plot) co
         g.setGradientFill (lit);
         g.strokePath (ridge, juce::PathStrokeType (1.2f));
     }
+
+    // "Now": the live sum as a bright ivory line at the front, moving every
+    // frame while the slices behind it stay frozen.
+    const float* live = history.data() + (size_t) historyNewest * historyCols;
+    const float base = plot.getBottom() - 2.0f;
+    juce::Path now;
+    for (int x = 0; x < historyCols; ++x)
+    {
+        const float px = plot.getX() + (float) x / (float) (historyCols - 1) * plot.getWidth();
+        const float level = std::pow (juce::jlimit (0.0f, 1.0f, (live[x] - floor3d) / (heatTopDb - floor3d)), 1.8f);
+        const float py = base - level * amplitude;
+        if (x == 0) now.startNewSubPath (px, py);
+        else        now.lineTo (px, py);
+    }
+    g.setColour (Theme::needleAccent.withAlpha (0.12f));
+    g.strokePath (now, juce::PathStrokeType (6.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour (Theme::needleAccent.withAlpha (0.25f));
+    g.strokePath (now, juce::PathStrokeType (3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    g.setColour (Theme::needleAccent);
+    g.strokePath (now, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 }
 
 void OverlayView::paint (juce::Graphics& g)
@@ -712,11 +826,14 @@ void OverlayView::paint (juce::Graphics& g)
         Theme::drawFace (g, top);
         const auto plot = plotArea (top, true);
         plotBounds = plot;
+        if (glow)
+            rebuildGlowImage (numShown);
         drawAxes (g, top, plot, true);
         drawTraces (g, plot);
 
         Theme::drawFace (g, content);
         const auto wf = content.withTrimmedLeft (34.0f).withTrimmedRight (10.0f).reduced (0.0f, 4.0f);
+        waterfallBounds = wf;
         g.drawImage (waterfall, wf, juce::RectanglePlacement::stretchToFit);
         g.setColour (Theme::textSecondary);
         g.setFont (Theme::font (9.5f));
@@ -730,6 +847,9 @@ void OverlayView::paint (juce::Graphics& g)
         Theme::drawFace (g, content);
         const auto plot = plotArea (content, true);
         plotBounds = plot;
+        waterfallBounds = {};
+        if (glow)
+            rebuildGlowImage (numShown);
 
         if (style == Style::grey3d)
         {
@@ -751,7 +871,152 @@ void OverlayView::paint (juce::Graphics& g)
                     juce::Justification::right);
     }
 
+    drawReadout (g);
     drawSidebar (g, sidePanel);
+}
+
+//==============================================================================
+void OverlayView::setHover (juce::Point<float> position)
+{
+    const bool over = plotBounds.contains (position) || waterfallBounds.contains (position);
+    setMouseCursor (over ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
+    if (over == hovering && position == hoverPos)
+        return;
+    hovering = over;
+    hoverPos = position;
+    repaint();
+}
+
+void OverlayView::showReadoutAt (juce::Point<float> position) { setHover (position); }
+
+void OverlayView::hideReadout()
+{
+    if (! hovering)
+        return;
+    hovering = false;
+    repaint();
+}
+
+void OverlayView::mouseMove (const juce::MouseEvent& e) { setHover (e.position); }
+void OverlayView::mouseDrag (const juce::MouseEvent& e) { setHover (e.position); }
+void OverlayView::mouseExit (const juce::MouseEvent&)   { hideReadout(); }
+
+namespace
+{
+    juce::String formatHz (float hz)
+    {
+        if (hz < 100.0f)  return juce::String (hz, 1);
+        if (hz < 1000.0f) return juce::String (juce::roundToInt (hz));
+        return juce::String (hz / 1000.0f, hz < 10000.0f ? 2 : 1) + "k";
+    }
+
+    /// The nearest note and how far off it is, e.g. "A4 +3".
+    juce::String noteName (float hz)
+    {
+        const char* names[] { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+        const float midi = 69.0f + 12.0f * std::log2 (hz / 440.0f);
+        const int note = juce::roundToInt (midi);
+        const int cents = juce::roundToInt ((midi - (float) note) * 100.0f);
+        return juce::String (names[((note % 12) + 12) % 12]) + juce::String (note / 12 - 1) + "  "
+             + (cents >= 0 ? juce::String ("+") : juce::String::fromUTF8 ("\xe2\x88\x92")) + juce::String (std::abs (cents)) + "c";
+    }
+}
+
+/// Hover: an ivory crosshair through the graph (and the waterfall in Split),
+/// a dot where it crosses each trace, and a large Hz / dB readout with every
+/// shown input's level at that frequency, loudest first.
+void OverlayView::drawReadout (juce::Graphics& g) const
+{
+    if (! hovering || plotBounds.isEmpty())
+        return;
+
+    const auto plot = plotBounds;
+    const float x = juce::jlimit (plot.getX(), plot.getRight(), hoverPos.x);
+    const float norm = (x - plot.getX()) / plot.getWidth();
+    const float hz = freqAt (norm);
+    const float bottom = bottomDb();
+    const bool inPlot = plot.contains (hoverPos);
+    const float cursorDb = juce::jmap (hoverPos.y, plot.getY(), plot.getBottom(), topDb, bottom);
+
+    const auto ivory = Theme::needleAccent;
+    g.setColour (ivory.withAlpha (0.6f));
+    g.drawLine (x, plot.getY(), x, plot.getBottom(), 1.0f);
+    if (! waterfallBounds.isEmpty())
+        g.drawLine (x, waterfallBounds.getY(), x, waterfallBounds.getBottom(), 1.0f);
+    if (inPlot)
+    {
+        g.setColour (ivory.withAlpha (0.35f));
+        g.drawLine (plot.getX(), hoverPos.y, plot.getRight(), hoverPos.y, 1.0f);
+    }
+
+    // Each shown input's level here, loudest first.
+    std::vector<std::pair<float, int>> levels;
+    for (int s = 0; s < Sources::count; ++s)
+        if (isVisible (s))
+            levels.push_back ({ traceLevelAt (s, norm), s });
+    std::sort (levels.begin(), levels.end(), [] (const auto& a, const auto& b) { return a.first > b.first; });
+
+    for (const auto& [level, s] : levels)
+    {
+        if (level < bottom)
+            continue;
+        const float y = juce::jmap (juce::jmin (topDb, level), topDb, bottom, plot.getY(), plot.getBottom());
+        g.setColour (juce::Colours::black);
+        g.fillEllipse (juce::Rectangle<float> (9.0f, 9.0f).withCentre ({ x, y }));
+        g.setColour (colours[(size_t) s]);
+        g.fillEllipse (juce::Rectangle<float> (6.0f, 6.0f).withCentre ({ x, y }));
+    }
+
+    // The box sits in the top corner away from the cursor.
+    const float rowH = 19.0f;
+    const float boxW = 236.0f;
+    const float boxH = 78.0f + rowH * (float) levels.size();
+    const bool left = x > plot.getX() + plot.getWidth() * 0.6f;
+    auto box = juce::Rectangle<float> (left ? plot.getX() + 10.0f : plot.getRight() - boxW - 10.0f, plot.getY() + 22.0f, boxW, boxH);
+
+    g.setColour (Theme::panel.withAlpha (0.9f));
+    g.fillRoundedRectangle (box, 4.0f);
+    g.setColour (Theme::panelEdge);
+    g.drawRoundedRectangle (box.reduced (0.5f), 4.0f, 1.0f);
+    g.setColour (ivory);
+    g.fillRect (box.withWidth (3.0f).reduced (0.0f, 4.0f));
+
+    auto inner = box.reduced (12.0f, 8.0f);
+    auto hzRow = inner.removeFromTop (36.0f);
+    g.setColour (Theme::textPrimary);
+    g.setFont (Theme::mono (32.0f, true));
+    const auto hzText = formatHz (hz);
+    const float hzWidth = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), hzText);
+    g.drawText (hzText, hzRow, juce::Justification::centredLeft);
+    g.setColour (Theme::textSecondary);
+    g.setFont (Theme::font (13.0f, true));
+    g.drawText ("Hz", hzRow.withTrimmedLeft (hzWidth + 5.0f).withTrimmedTop (10.0f), juce::Justification::centredLeft);
+    g.setFont (Theme::mono (12.0f));
+    g.drawText (noteName (hz), hzRow.withTrimmedTop (10.0f), juce::Justification::centredRight);
+
+    auto dbRow = inner.removeFromTop (24.0f);
+    g.setColour (inPlot ? ivory : Theme::textSecondary);
+    g.setFont (Theme::mono (20.0f, true));
+    g.drawText (inPlot ? juce::String (cursorDb, 1) : juce::String ("--"), dbRow.removeFromLeft (90.0f), juce::Justification::centredLeft);
+    g.setColour (Theme::textSecondary);
+    g.setFont (Theme::font (11.0f));
+    g.drawText ("dBFS  cursor", dbRow, juce::Justification::centredLeft);
+
+    inner.removeFromTop (4.0f);
+    for (const auto& [level, s] : levels)
+    {
+        auto row = inner.removeFromTop (rowH);
+        g.setColour (colours[(size_t) s]);
+        g.fillRoundedRectangle (row.removeFromLeft (14.0f).withSizeKeepingCentre (14.0f, 10.0f), 2.0f);
+        row.removeFromLeft (6.0f);
+        g.setFont (Theme::mono (13.0f, true));
+        g.setColour (level >= bottom ? Theme::textPrimary : Theme::textSecondary);
+        g.drawText (level >= bottom ? juce::String (level, 1) : juce::String ("--"), row.removeFromRight (56.0f),
+                    juce::Justification::centredRight);
+        g.setColour (Theme::textSecondary);
+        g.setFont (Theme::font (12.0f));
+        g.drawText (Sources::letter (s) + "  " + names[(size_t) s], row, juce::Justification::centredLeft, true);
+    }
 }
 
 void OverlayView::drawSidebar (juce::Graphics& g, juce::Rectangle<float> area)

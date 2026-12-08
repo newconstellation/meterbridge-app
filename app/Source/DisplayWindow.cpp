@@ -235,6 +235,8 @@ void DisplayContent::setChromeHidden (bool hidden)
     auto mouse = juce::Desktop::getInstance().getMainMouseSource();
     if (hidden) mouse.hideCursor();
     else        mouse.revealCursor();
+    if (hidden && overlay != nullptr)
+        overlay->hideReadout();   // the cursor is hidden, so is its readout
 
     resized();
     repaint();
