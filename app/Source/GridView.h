@@ -16,13 +16,15 @@ public:
     void update (MeterHub&, int source);
     void resetDisplay();
 
-    /// Tool ids per slot, for saving.
+    /// Tool ids per slot, for saving ("spectrum:low" when a slot has a view setting such as zoom).
     juce::StringArray getKindIds() const;
     std::function<void()> onLayoutChanged;
 
     void resized() override;
 
 private:
+    void watchModule (MeterSlot&);
+
     DisplayPreset preset;
     std::vector<std::unique_ptr<MeterSlot>> slots;
 };

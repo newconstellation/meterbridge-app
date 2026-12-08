@@ -971,13 +971,46 @@ void PhasePanel::paint (juce::Graphics& g)
 //==============================================================================
 SpectrumView::SpectrumView()
 {
+    zoomButton.setTooltip ("Zoom: the whole range, or Low (20-400 Hz), Mid (400 Hz-4 kHz) or Hi (3-20 kHz)");
+    zoomButton.setColour (juce::TextButton::buttonColourId, Theme::face);
+    zoomButton.setColour (juce::TextButton::textColourOffId, Theme::spectrumAccent);
+    zoomButton.onClick = [this]
+    {
+        juce::PopupMenu menu;
+        menu.addSectionHeader ("Zoom");
+        for (auto z : FrequencyZoom::all)
+            menu.addItem (FrequencyZoom::name (z) + "   " + FrequencyZoom::rangeText (z), true, z == zoom, [this, z]
+            {
+                setZoom (z);
+                if (onZoomChanged)
+                    onZoomChanged();
+            });
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (zoomButton));
+    };
+    addAndMakeVisible (zoomButton);
+
     prepare (48000.0);
+    setZoom (FrequencyZoom::Zoom::full);
+}
+
+void SpectrumView::setZoom (FrequencyZoom::Zoom z)
+{
+    const bool changed = z != zoom;
+    zoom = z;
+    zoomRange = FrequencyZoom::range (z);
+    zoomButton.setButtonText ((z == FrequencyZoom::Zoom::full ? juce::String ("Zoom: Full")
+                                                              : FrequencyZoom::name (z) + "  " + FrequencyZoom::rangeText (z))
+                              + juce::String::fromUTF8 (" \xe2\x96\xbe"));
+    if (changed)
+        prepare (sampleRate);   // new FFT size for Low, and a fresh spectrogram for the new range
+    resized();
+    repaint();
 }
 
 void SpectrumView::prepare (double newSampleRate)
 {
     sampleRate = newSampleRate;
-    analyzer.prepare (fftOrder, sampleRate);
+    analyzer.prepare (FrequencyZoom::fftOrder (zoom, fftOrder), sampleRate);
     analyzer.setAveraging (0.75f);
     ring.assign (static_cast<size_t> (analyzer.getFftSize()), 0.0f);
     frame.assign (ring.size(), 0.0f);
@@ -986,7 +1019,12 @@ void SpectrumView::prepare (double newSampleRate)
     spectrogram = juce::Image (juce::Image::RGB, 480, spectrogramRows, true);
 }
 
-void SpectrumView::resized() {}
+void SpectrumView::resized()
+{
+    // In the title strip, clear of a layout slot's own menu button at the right end.
+    const int w = zoomButton.getButtonText().length() > 14 ? 150 : 104;
+    zoomButton.setBounds (getWidth() - 34 - w, 2, w, static_cast<int> (Theme::titleHeight) - 4);
+}
 
 void SpectrumView::pushSamples (const float* samples, int numSamples)
 {
@@ -1018,8 +1056,20 @@ float SpectrumView::levelBetween (float hzLo, float hzHi, bool peak) const noexc
     const auto& data = peak ? analyzer.getPeakHoldDb() : analyzer.getMagnitudesDb();
     const int numBins = analyzer.getNumBins();
     const float binHz = static_cast<float> (sampleRate) / static_cast<float> (analyzer.getFftSize());
-    const int lo = juce::jlimit (1, numBins - 1, static_cast<int> (hzLo / binHz));
-    const int hi = juce::jlimit (lo, numBins - 1, static_cast<int> (hzHi / binHz));
+    const float loBin = hzLo / binHz, hiBin = hzHi / binHz;
+
+    // Narrower than a bin (the low end, and zoomed views): interpolate between
+    // bins so the line stays smooth instead of stepping.
+    if (hiBin - loBin < 1.0f)
+    {
+        const float pos = juce::jlimit (1.0f, static_cast<float> (numBins - 2), 0.5f * (loBin + hiBin));
+        const int b = static_cast<int> (pos);
+        const float frac = pos - static_cast<float> (b);
+        return data[static_cast<size_t> (b)] + (data[static_cast<size_t> (b) + 1] - data[static_cast<size_t> (b)]) * frac;
+    }
+
+    const int lo = juce::jlimit (1, numBins - 1, static_cast<int> (loBin));
+    const int hi = juce::jlimit (lo, numBins - 1, static_cast<int> (hiBin));
 
     float level = -200.0f;
     for (int b = lo; b <= hi; ++b)
@@ -1041,8 +1091,8 @@ void SpectrumView::addSpectrogramColumn()
         {
             const float lo = static_cast<float> (col) / static_cast<float> (w);
             const float hi = static_cast<float> (col + 1) / static_cast<float> (w);
-            const float hzLo = 20.0f * std::pow (1000.0f, lo);
-            const float hzHi = 20.0f * std::pow (1000.0f, hi);
+            const float hzLo = zoomRange.hzAt (lo);
+            const float hzHi = zoomRange.hzAt (hi);
             const float db = levelBetween (hzLo, hzHi, false) + tiltAt (0.5f * (hzLo + hzHi));
             spectrogram.setPixelAt (col, 0, Theme::heat ((db + 90.0f) / 84.0f));
         }
@@ -1053,10 +1103,10 @@ void SpectrumView::addSpectrogramColumn()
 
     for (int row = 0; row < h; ++row)
     {
-        // Row 0 is 20 kHz, the last row 20 Hz.
+        // Row 0 is the top of the range (20 kHz at Full), the last row the bottom.
         const float pos = 1.0f - (static_cast<float> (row) + 0.5f) / static_cast<float> (h);
-        const float hzLo = 20.0f * std::pow (1000.0f, pos - 0.5f / static_cast<float> (h));
-        const float hzHi = 20.0f * std::pow (1000.0f, pos + 0.5f / static_cast<float> (h));
+        const float hzLo = zoomRange.hzAt (pos - 0.5f / static_cast<float> (h));
+        const float hzHi = zoomRange.hzAt (pos + 0.5f / static_cast<float> (h));
         const float db = levelBetween (hzLo, hzHi, false) + tiltAt (0.5f * (hzLo + hzHi));
         spectrogram.setPixelAt (w - 1, row, Theme::heat ((db + 90.0f) / 84.0f));
     }
@@ -1075,7 +1125,7 @@ void SpectrumView::paint (juce::Graphics& g)
     auto plot = area.reduced (4.0f).withTrimmedLeft (24.0f).withTrimmedBottom (14.0f);
     constexpr float minDb = -90.0f, maxDb = 6.0f;
     auto dbToY = [&] (float db) { return plot.getBottom() - (juce::jlimit (minDb, maxDb, db) - minDb) / (maxDb - minDb) * plot.getHeight(); };
-    auto hzToX = [&] (float hz) { return plot.getX() + plot.getWidth() * std::log (hz / 20.0f) / std::log (1000.0f); };
+    auto hzToX = [&] (float hz) { return plot.getX() + plot.getWidth() * zoomRange.normAt (hz); };
 
     g.setFont (Theme::font (9.5f));
     for (float db = -84.0f; db <= 0.0f; db += 12.0f)
@@ -1087,22 +1137,24 @@ void SpectrumView::paint (juce::Graphics& g)
                     juce::Justification::centredLeft);
     }
 
-    for (float hz : { 30.0f, 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f, 20000.0f })
+    for (float hz : FrequencyZoom::marks (zoom))
     {
         const float x = hzToX (hz);
         g.setColour (Theme::grid);
         g.drawVerticalLine (juce::roundToInt (x), plot.getY(), plot.getBottom());
         g.setColour (Theme::frequencyColour (hz).withAlpha (0.9f));
-        const auto label = hz >= 1000.0f ? juce::String (juce::roundToInt (hz / 1000.0f)) + "k" : juce::String (juce::roundToInt (hz));
-        g.drawText (label, juce::Rectangle<float> (x - 18.0f, plot.getBottom() + 2.0f, 36.0f, 12.0f), juce::Justification::centred);
+        // Labels at the ends of a zoom slide inwards so they never clip.
+        const float centre = FrequencyZoom::clampLabelCentre (x, 14.0f, area.getX() + 2.0f, area.getRight());
+        g.drawText (FrequencyZoom::label (hz), juce::Rectangle<float> (centre - 18.0f, plot.getBottom() + 2.0f, 36.0f, 12.0f),
+                    juce::Justification::centred);
     }
 
     juce::Path line, fill, peakLine;
     const int width = juce::roundToInt (plot.getWidth());
     for (int px = 0; px <= width; px += 2)
     {
-        const float hzLo = 20.0f * std::pow (1000.0f, static_cast<float> (px) / static_cast<float> (width));
-        const float hzHi = 20.0f * std::pow (1000.0f, static_cast<float> (px + 2) / static_cast<float> (width));
+        const float hzLo = zoomRange.hzAt (static_cast<float> (px) / static_cast<float> (width));
+        const float hzHi = zoomRange.hzAt (static_cast<float> (px + 2) / static_cast<float> (width));
         const float t = tiltAt (hzLo);
         const float x = plot.getX() + static_cast<float> (px);
         const float y = dbToY (levelBetween (hzLo, hzHi, false) + t);
@@ -1125,10 +1177,10 @@ void SpectrumView::paint (juce::Graphics& g)
     fill.lineTo (plot.getRight(), plot.getBottom());
     fill.closeSubPath();
 
-    juce::ColourGradient rainbow (Theme::frequencyColour (20.0f), plot.getX(), 0.0f,
-                                  Theme::frequencyColour (20000.0f), plot.getRight(), 0.0f, false);
-    for (float hz : { 60.0f, 200.0f, 600.0f, 2000.0f, 6000.0f })
-        rainbow.addColour ((hzToX (hz) - plot.getX()) / plot.getWidth(), Theme::frequencyColour (hz));
+    juce::ColourGradient rainbow (Theme::frequencyColour (zoomRange.lowHz), plot.getX(), 0.0f,
+                                  Theme::frequencyColour (zoomRange.highHz), plot.getRight(), 0.0f, false);
+    for (float stop = 0.125f; stop < 1.0f; stop += 0.125f)
+        rainbow.addColour (stop, Theme::frequencyColour (zoomRange.hzAt (stop)));
 
     g.setGradientFill (rainbow);
     g.setOpacity (0.35f);
@@ -1146,7 +1198,7 @@ void SpectrumView::paint (juce::Graphics& g)
     g.setFont (Theme::font (9.0f));
     if (verticalSpectrogram)
     {
-        for (float hz : { 100.0f, 1000.0f, 10000.0f })
+        for (float hz : FrequencyZoom::marks (zoom))
         {
             g.setColour (juce::Colours::white.withAlpha (0.10f));
             g.drawVerticalLine (juce::roundToInt (hzToX (hz)), sgPlot.getY(), sgPlot.getBottom());
@@ -1156,11 +1208,11 @@ void SpectrumView::paint (juce::Graphics& g)
         g.drawText ("time", juce::Rectangle<float> (sgArea.getX() + 2.0f, sgPlot.getBottom() - 10.0f, 22.0f, 10.0f), juce::Justification::centredLeft);
         return;
     }
-    for (float hz : { 100.0f, 1000.0f, 10000.0f })
+    for (float hz : FrequencyZoom::marks (zoom))
     {
-        const float y = sgPlot.getBottom() - sgPlot.getHeight() * std::log (hz / 20.0f) / std::log (1000.0f);
+        const float y = sgPlot.getBottom() - sgPlot.getHeight() * zoomRange.normAt (hz);
         g.setColour (Theme::frequencyColour (hz));
-        g.drawText (hz >= 1000.0f ? juce::String (juce::roundToInt (hz / 1000.0f)) + "k" : juce::String (juce::roundToInt (hz)),
+        g.drawText (FrequencyZoom::label (hz),
                     juce::Rectangle<float> (sgArea.getX() + 2.0f, y - 5.0f, 22.0f, 10.0f), juce::Justification::centredLeft);
     }
     g.setColour (Theme::textSecondary);

@@ -142,7 +142,7 @@ juce::ValueTree DisplayContent::getState() const
     else
     {
         for (const auto* key : { "overlayStyle", "overlayShown", "overlayAveraging", "overlayPeak", "overlayRange",
-                                 "overlaySlots", "overlayThickness" })
+                                 "overlaySlots", "overlayThickness", "overlayGlow", "overlayZoom" })
             if (overlayState.hasProperty (key))
                 state.setProperty (key, overlayState.getProperty (key), nullptr);
     }

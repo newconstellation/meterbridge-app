@@ -13,6 +13,10 @@ plugin, so both products look and measure the same.
     (newest at the top, frequency across) and the Peak + Average dual-needle
     gauge is redrawn in a VU hardware style (backlit face, PEAK/AVERAGE key,
     peak-hold flag, OVER lamp, PK/AVG/CR readouts).
+  - `ui/FrequencyZoom.h` (new), `ui/MeterViews.*`, `ui/MeterModules.*`: the
+    spectrum gets a zoom button (Full / Low 20-400 Hz / Mid 400 Hz-4 kHz /
+    Hi 3-20 kHz; Low uses a 16k FFT), sub-bin interpolation so zoomed lines
+    stay smooth, and `MeterModule::get/setViewState` so a layout can save it.
   - `core/SpectrumAnalyzer`: `resetPeaks()` clears only the peak curve, so the
     overlay can run its own peak hold and release time.
 

@@ -11,10 +11,20 @@ GridView::GridView (const juce::String& viewId, const juce::StringArray& savedKi
     for (size_t i = 0; i < preset.slots.size(); ++i)
     {
         auto slot = std::make_unique<MeterSlot>();
+        auto* raw = slot.get();
         const auto fallback = preset.slots[i].kind;
-        slot->setKind ((int) i < savedKinds.size() ? MeterKinds::fromId (savedKinds[(int) i], fallback) : fallback);
-        slot->onKindChosen = [this] (MeterKind)
+
+        // Saved as "kind" or "kind:viewState", e.g. "spectrum:low".
+        const auto saved = (int) i < savedKinds.size() ? savedKinds[(int) i].trim() : juce::String();
+        const auto kindId = saved.upToFirstOccurrenceOf (":", false, false);
+        slot->setKind (saved.isNotEmpty() ? MeterKinds::fromId (kindId, fallback) : fallback);
+        watchModule (*raw);
+        if (auto* m = raw->getModule())
+            m->setViewState (saved.fromFirstOccurrenceOf (":", false, false));
+
+        slot->onKindChosen = [this, raw] (MeterKind)
         {
+            watchModule (*raw);
             if (onLayoutChanged)
                 onLayoutChanged();
         };
@@ -23,11 +33,27 @@ GridView::GridView (const juce::String& viewId, const juce::StringArray& savedKi
     }
 }
 
+void GridView::watchModule (MeterSlot& slot)
+{
+    if (auto* m = slot.getModule())
+        m->onViewStateChanged = [this]
+        {
+            if (onLayoutChanged)
+                onLayoutChanged();
+        };
+}
+
 juce::StringArray GridView::getKindIds() const
 {
     juce::StringArray ids;
     for (const auto& slot : slots)
-        ids.add (MeterKinds::toId (slot->getKind()));
+    {
+        auto id = MeterKinds::toId (slot->getKind());
+        if (auto* m = slot->getModule())
+            if (const auto viewState = m->getViewState(); viewState.isNotEmpty())
+                id << ":" << viewState;
+        ids.add (id);
+    }
     return ids;
 }
 
