@@ -7,14 +7,13 @@
 
 namespace
 {
-    constexpr float minHz = 20.0f, maxHz = 20000.0f;
     constexpr float sidebarGap = 8.0f;
 
     float dbToPower (float db) noexcept { return std::pow (10.0f, db * 0.1f); }
 }
 
-float OverlayView::freqAt (float norm) noexcept { return minHz * std::pow (maxHz / minHz, norm); }
-float OverlayView::normAt (float hz) noexcept { return std::log (hz / minHz) / std::log (maxHz / minHz); }
+float OverlayView::freqAt (float norm) const noexcept { return zoomRange.hzAt (norm); }
+float OverlayView::normAt (float hz) const noexcept { return zoomRange.normAt (hz); }
 
 juce::String OverlayView::styleId (Style s)
 {
@@ -89,7 +88,17 @@ OverlayView::OverlayView()
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (rangeButton));
     };
 
-    for (auto* b : { &peakButton, &rangeButton })
+    zoomButton.setTooltip ("Zoom: the whole range, or Low (20-400 Hz), Mid (400 Hz-4 kHz) or Hi (3-20 kHz)");
+    zoomButton.onClick = [this]
+    {
+        juce::PopupMenu menu;
+        menu.addSectionHeader ("Zoom");
+        for (auto z : FrequencyZoom::all)
+            menu.addItem (FrequencyZoom::name (z) + "   " + FrequencyZoom::rangeText (z), true, z == zoom, [this, z] { setZoom (z); });
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (zoomButton));
+    };
+
+    for (auto* b : { &peakButton, &rangeButton, &zoomButton })
     {
         b->setColour (juce::TextButton::buttonColourId, Theme::face);
         b->setColour (juce::TextButton::textColourOffId, Theme::spectrumAccent);
@@ -102,6 +111,25 @@ OverlayView::OverlayView()
     setAveragingIndex (2);
     setPeakIndex (2);
     setRangeIndex (1);
+    setZoom (Zoom::full);
+}
+
+void OverlayView::setZoom (Zoom z)
+{
+    const bool changed = z != zoom;
+    const bool newFft = FrequencyZoom::fftOrder (z, fftOrder) != FrequencyZoom::fftOrder (zoom, fftOrder);
+    zoom = z;
+    zoomRange = FrequencyZoom::range (z);
+    zoomButton.setButtonText ((z == Zoom::full ? juce::String ("Zoom: Full") : "Zoom: " + FrequencyZoom::name (z) + "  " + FrequencyZoom::rangeText (z))
+                              + juce::String::fromUTF8 (" \xe2\x96\xbe"));
+    if (changed)
+    {
+        // History drawn for the old range means nothing at the new one.
+        if (newFft)
+            prepare (sampleRate);
+        resetDisplay();
+    }
+    settingsChanged();
 }
 
 void OverlayView::settingsChanged()
@@ -182,6 +210,7 @@ void OverlayView::saveTo (juce::ValueTree& state) const
     state.setProperty ("overlayAveraging", averagingIndex, nullptr);
     state.setProperty ("overlayPeak", peakIndex, nullptr);
     state.setProperty ("overlayRange", rangeIndex, nullptr);
+    state.setProperty ("overlayZoom", FrequencyZoom::id (zoom), nullptr);
 
     juce::StringArray ids, widths;
     for (int i = 0; i < Sources::count; ++i)
@@ -205,6 +234,7 @@ void OverlayView::restoreFrom (const juce::ValueTree& state, AudioEngine& e)
     setPeakIndex (state.getProperty ("overlayPeak", 2));
     setRangeIndex (state.getProperty ("overlayRange", 1));
     setGlow (state.getProperty ("overlayGlow", true));
+    setZoom (FrequencyZoom::fromId (state.getProperty ("overlayZoom", "full").toString()));
 
     const auto ids = juce::StringArray::fromTokens (state.getProperty ("overlaySlots").toString(), ",", {});
     const auto widths = juce::StringArray::fromTokens (state.getProperty ("overlayThickness").toString(), ",", {});
@@ -271,7 +301,7 @@ void OverlayView::prepare (double rate)
     {
         for (auto& side : c.sides)
         {
-            side.analyzer.prepare (fftOrder, sampleRate);
+            side.analyzer.prepare (FrequencyZoom::fftOrder (zoom, fftOrder), sampleRate);
             side.ring.assign ((size_t) side.analyzer.getFftSize(), 0.0f);
             side.frame.assign (side.ring.size(), 0.0f);
             side.ringWrite = side.samplesSinceFrame = 0;
@@ -555,6 +585,7 @@ void OverlayView::resized()
     averagingButton.setBounds (styleButton.getBounds().translated (-124, 0).withWidth (118));
     peakButton.setBounds (averagingButton.getBounds().translated (-124, 0).withWidth (118));
     rangeButton.setBounds (peakButton.getBounds().translated (-134, 0).withWidth (128));
+    zoomButton.setBounds (rangeButton.getBounds().translated (-186, 0).withWidth (180));
 }
 
 juce::Rectangle<float> OverlayView::plotArea (juce::Rectangle<float> face, bool withHzLabels) const
@@ -579,18 +610,17 @@ void OverlayView::drawAxes (juce::Graphics& g, juce::Rectangle<float> face, juce
                     juce::Justification::centredRight);
     }
 
-    const std::pair<float, const char*> marks[] { { 30.0f, "30" }, { 50.0f, "50" }, { 100.0f, "100" }, { 200.0f, "200" },
-                                                  { 500.0f, "500" }, { 1000.0f, "1k" }, { 2000.0f, "2k" },
-                                                  { 5000.0f, "5k" }, { 10000.0f, "10k" }, { 20000.0f, "20k" } };
-    for (const auto& [hz, label] : marks)
+    for (const float hz : FrequencyZoom::marks (zoom))
     {
         const float x = plot.getX() + normAt (hz) * plot.getWidth();
         g.setColour (Theme::grid);
         g.drawVerticalLine ((int) x, plot.getY(), plot.getBottom());
         if (hzLabels)
         {
+            // Labels at the very ends of a zoom slide inwards so they never clip.
+            const float centre = FrequencyZoom::clampLabelCentre (x, 16.0f, face.getX() + 4.0f, face.getRight() - 2.0f);
             g.setColour (Theme::textSecondary);
-            g.drawText (label, juce::Rectangle<float> (x - 20.0f, plot.getBottom() + 3.0f, 40.0f, 13.0f),
+            g.drawText (FrequencyZoom::label (hz), juce::Rectangle<float> (centre - 20.0f, plot.getBottom() + 3.0f, 40.0f, 13.0f),
                         juce::Justification::centred);
         }
     }
@@ -815,7 +845,9 @@ void OverlayView::paint (juce::Graphics& g)
     for (int s = 0; s < Sources::count; ++s)
         numShown += isVisible (s) ? 1 : 0;
 
-    const auto title = "Spectrum overlay  " + juce::String (numShown) + (numShown == 1 ? " input" : " inputs");
+    auto title = "Spectrum overlay  " + juce::String (numShown) + (numShown == 1 ? " input" : " inputs");
+    if (zoom != Zoom::full)
+        title << juce::String::fromUTF8 ("  \xc2\xb7  ") << FrequencyZoom::name (zoom).toUpperCase() << " ZOOM";
     auto content = Theme::drawPanel (g, mainPanel, title, Theme::spectrumAccent).reduced (6.0f);
 
     if (style == Style::split)

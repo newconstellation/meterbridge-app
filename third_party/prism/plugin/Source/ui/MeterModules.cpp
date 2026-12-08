@@ -211,6 +211,22 @@ namespace
     class SpectrumModule final : public ViewModule<SpectrumView>
     {
     public:
+        SpectrumModule()
+        {
+            view.onZoomChanged = [this]
+            {
+                if (onViewStateChanged)
+                    onViewStateChanged();
+            };
+        }
+
+        juce::String getViewState() const override
+        {
+            return view.getZoom() == FrequencyZoom::Zoom::full ? juce::String() : FrequencyZoom::id (view.getZoom());
+        }
+
+        void setViewState (const juce::String& s) override { view.setZoom (FrequencyZoom::fromId (s)); }
+
         void update (const ModuleContext& c) override
         {
             if (! juce::exactlyEqual (c.sampleRate, sampleRate))

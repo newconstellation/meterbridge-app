@@ -3,6 +3,7 @@
 #include "MeterHub.h"
 
 #include <prism/SpectrumAnalyzer.h>
+#include "ui/FrequencyZoom.h"
 
 #include <array>
 #include <vector>
@@ -27,6 +28,9 @@
 /// Traces can glow: a soft halo around each line and a fill in the source's
 /// colour that fades downward under it. Hovering the graph shows a crosshair
 /// with a large Hz / dB readout and each shown input's level at that Hz.
+///
+/// Zoom: Full (20 Hz - 20 kHz), Low (20 - 400 Hz), Mid (400 Hz - 4 kHz) or
+/// Hi (3 - 20 kHz). Traces, background history and Hz marks all follow it.
 class OverlayView final : public juce::Component
 {
 public:
@@ -55,6 +59,11 @@ public:
     static constexpr std::array<float, 3> rangeChoices { -60.0f, -84.0f, -96.0f };
     void setRangeIndex (int index);
     int getRangeIndex() const noexcept { return rangeIndex; }
+
+    /// Frequency zoom: Full, Low, Mid or Hi. Changing it starts the background history afresh.
+    using Zoom = FrequencyZoom::Zoom;
+    void setZoom (Zoom);
+    Zoom getZoom() const noexcept { return zoom; }
 
     /// Line thickness choices for a slot's trace, in pixels.
     static constexpr std::array<float, 4> thicknessChoices { 1.2f, 2.2f, 3.5f, 5.0f };
@@ -155,10 +164,12 @@ private:
     float traceLevelAt (int source, float norm) const noexcept;
     void drawSidebar (juce::Graphics&, juce::Rectangle<float> area);
 
-    static float freqAt (float norm) noexcept;   // 0..1 -> 20 Hz..20 kHz, log
-    static float normAt (float hz) noexcept;
+    float freqAt (float norm) const noexcept;   // 0..1 -> the zoom's range, log
+    float normAt (float hz) const noexcept;
 
     Style style = Style::grey3d;
+    Zoom zoom = Zoom::full;
+    FrequencyZoom::Range zoomRange = FrequencyZoom::range (Zoom::full);
     double sampleRate = 48000.0;
     std::array<Channel, Sources::count> channels;
     std::array<juce::String, Sources::count> slotIds;
@@ -187,7 +198,7 @@ private:
     juce::Image glowImage { juce::Image::ARGB, tracePoints, glowRows, true };
     void rebuildGlowImage (int numShown);
 
-    juce::TextButton styleButton, averagingButton, peakButton, rangeButton;
+    juce::TextButton styleButton, averagingButton, peakButton, rangeButton, zoomButton;
     juce::Rectangle<float> plotBounds, waterfallBounds;
     bool glow = true;
     bool hovering = false;

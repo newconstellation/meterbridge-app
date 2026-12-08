@@ -44,6 +44,12 @@ public:
     /// Clears peak holds and histories (the Reset button).
     virtual void resetDisplay() {}
 
+    /// Meter Bridge local addition: a module's own view setting (the
+    /// spectrum's zoom) as a short string, so a layout can save it.
+    virtual juce::String getViewState() const { return {}; }
+    virtual void setViewState (const juce::String&) {}
+    std::function<void()> onViewStateChanged;
+
     static std::unique_ptr<MeterModule> create (MeterKind kind);
 };
 

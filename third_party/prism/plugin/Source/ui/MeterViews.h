@@ -2,6 +2,8 @@
 
 #include <prism/SpectrumAnalyzer.h>
 
+#include "FrequencyZoom.h"
+
 #include <juce_gui_basics/juce_gui_basics.h>
 
 #include <array>
@@ -228,6 +230,12 @@ public:
     void pushSamples (const float* samples, int numSamples);
 
     void setTiltEnabled (bool shouldTilt) { tilt = shouldTilt; repaint(); }
+
+    // Meter Bridge local addition: frequency zoom (Full / Low / Mid / Hi),
+    // picked from a button in the title strip.
+    void setZoom (FrequencyZoom::Zoom);
+    FrequencyZoom::Zoom getZoom() const noexcept { return zoom; }
+    std::function<void()> onZoomChanged;
     void resetPeakHold() { analyzer.reset(); }
 
     void paint (juce::Graphics&) override;
@@ -252,4 +260,8 @@ private:
     bool verticalSpectrogram = true; // waterfall by default; false = classic left-to-right
 
     juce::Image spectrogram;
+
+    FrequencyZoom::Zoom zoom = FrequencyZoom::Zoom::full;
+    FrequencyZoom::Range zoomRange = FrequencyZoom::range (FrequencyZoom::Zoom::full);
+    juce::TextButton zoomButton;
 };
