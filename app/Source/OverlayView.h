@@ -21,7 +21,12 @@
 /// - quietBlue: the summed waterfall behind the traces in one dim blue hue.
 /// - grey3d:    the sum as a grey 3D surface behind the traces (loud ridges warm
 ///              into heat colours), newest slice
-///              at the front, older slices stepping back into the distance.
+///              at the front, older slices stepping back and fading into the
+///              dark, with the live sum drawn as a bright ivory "now" line.
+///
+/// Traces can glow: a soft halo around each line and a fill in the source's
+/// colour that fades downward under it. Hovering the graph shows a crosshair
+/// with a large Hz / dB readout and each shown input's level at that Hz.
 class OverlayView final : public juce::Component
 {
 public:
@@ -69,6 +74,14 @@ public:
 
     void clearPeaks();
 
+    /// Soft glow and fading fill under each trace (on by default).
+    void setGlow (bool);
+    bool getGlow() const noexcept { return glow; }
+
+    /// Shows the hover readout at a point, as if the mouse were there (snapshots).
+    void showReadoutAt (juce::Point<float> position);
+    void hideReadout();
+
     std::function<void()> onSettingsChanged;
 
     void resetDisplay();
@@ -77,6 +90,9 @@ public:
     void resized() override;
     void mouseDown (const juce::MouseEvent&) override;
     void mouseDoubleClick (const juce::MouseEvent&) override { resetDisplay(); }
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override;
 
 private:
     static constexpr int fftOrder = 13;   // 8192 points
@@ -134,6 +150,9 @@ private:
     void drawAxes (juce::Graphics&, juce::Rectangle<float> face, juce::Rectangle<float> plot, bool hzLabels) const;
     void drawTraces (juce::Graphics&, juce::Rectangle<float> plot) const;
     void drawGrey3d (juce::Graphics&, juce::Rectangle<float> plot) const;
+    void drawReadout (juce::Graphics&) const;
+    void setHover (juce::Point<float> position);
+    float traceLevelAt (int source, float norm) const noexcept;
     void drawSidebar (juce::Graphics&, juce::Rectangle<float> area);
 
     static float freqAt (float norm) noexcept;   // 0..1 -> 20 Hz..20 kHz, log
@@ -163,8 +182,16 @@ private:
     int rangeIndex = 1;
     juce::Image waterfall { juce::Image::RGB, historyCols, historyRows, true };
 
+    // Glow fill: one column per trace point, drawn stretched over the plot.
+    static constexpr int glowRows = 200;
+    juce::Image glowImage { juce::Image::ARGB, tracePoints, glowRows, true };
+    void rebuildGlowImage (int numShown);
+
     juce::TextButton styleButton, averagingButton, peakButton, rangeButton;
-    juce::Rectangle<float> plotBounds;
+    juce::Rectangle<float> plotBounds, waterfallBounds;
+    bool glow = true;
+    bool hovering = false;
+    juce::Point<float> hoverPos;
     juce::Rectangle<float> mainPanel, sidePanel;
     std::array<juce::Rectangle<float>, Sources::count> eyeRects, soloRects, nameRects, thickRects;
 };

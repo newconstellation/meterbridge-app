@@ -4,12 +4,14 @@
 //   MeterBridgeSnapshot <view> <out.png> [seconds] [overlayStyle] [width] [height] [sourceId] [key=value ...]
 //   view: quad | strip4 | panel | arc | overlay | settings
 //   overlayStyle: grey3d | split | quietBlue
-//   key=value: extra window state, e.g. overlayThickness=1,3,1,0,2,1 overlayRange=0 overlayPeak=5
+//   key=value: extra window state, e.g. overlayThickness=1,3,1,0,2,1 overlayRange=0 overlayPeak=5 overlayGlow=0
+//   hover=x,y: show the overlay's hover readout at x, y (fractions of the overlay's width and height)
 
 #include "AppSettings.h"
 #include "AudioEngine.h"
 #include "DisplayWindow.h"
 #include "MeterHub.h"
+#include "OverlayView.h"
 #include "SettingsWindow.h"
 
 #include <cmath>
@@ -69,6 +71,7 @@ int main (int argc, char* argv[])
 
     MeterHub hub (engine);
 
+    juce::String hover;
     juce::ValueTree state ("Window");
     state.setProperty ("view", view, nullptr);
     state.setProperty ("overlayStyle", style, nullptr);
@@ -77,6 +80,11 @@ int main (int argc, char* argv[])
     for (int a = 8; a < argc; ++a)
     {
         const juce::String arg (argv[a]);
+        if (arg.startsWith ("hover="))
+        {
+            hover = arg.fromFirstOccurrenceOf ("=", false, false);
+            continue;
+        }
         state.setProperty (juce::Identifier (arg.upToFirstOccurrenceOf ("=", false, false)),
                            arg.fromFirstOccurrenceOf ("=", false, false), nullptr);
     }
@@ -113,6 +121,27 @@ int main (int argc, char* argv[])
         engine.processInputs (buffer.getArrayOfReadPointers(), numInputs, block);
         time += block / rate;
         hub.tick();
+    }
+
+    if (hover.isNotEmpty())
+    {
+        std::function<OverlayView* (juce::Component&)> find = [&find] (juce::Component& c) -> OverlayView*
+        {
+            if (auto* o = dynamic_cast<OverlayView*> (&c))
+                return o;
+            for (auto* child : c.getChildren())
+                if (auto* o = find (*child))
+                    return o;
+            return nullptr;
+        };
+        if (auto* overlay = find (content))
+        {
+            const auto xy = juce::StringArray::fromTokens (hover, ",", {});
+            const auto local = overlay->createComponentSnapshot ({ 1, 1 });   // lay out and paint once so the plot is known
+            juce::ignoreUnused (local);
+            overlay->showReadoutAt ({ xy[0].getFloatValue() * (float) overlay->getWidth(),
+                                      xy[1].getFloatValue() * (float) overlay->getHeight() });
+        }
     }
 
     juce::Image image;
